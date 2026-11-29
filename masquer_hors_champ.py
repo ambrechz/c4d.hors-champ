@@ -2,11 +2,13 @@
 Masquer hors champ (Cinema 4D)
 
 Masque les objets qui ne sont pas dans le champ de la caméra de rendu,
-sur l'image actuelle. Les objets masqués ont leurs deux points
-de visibilité (viewport + rendu) en rouge.
+sur l'image actuelle (points de visibilité viewport + rendu en rouge).
+Les générateurs hors champ (primitives, Cloneurs, Subdivision Surface,
+Extrusion...) sont en plus désactivés (croix rouge) : leur géométrie
+n'est plus calculée, ce qui libère de la mémoire.
 
-Relancer le script sur une autre image : il réaffiche d'abord ce qu'il
-avait masqué, puis recalcule.
+Relancer le script sur une autre image : il rétablit d'abord ce qu'il
+avait modifié, puis recalcule.
 """
 import math
 import c4d
@@ -19,14 +21,23 @@ MARGE = 0.02
 # True : masque aussi dans le viewport. False : seulement au rendu.
 MASQUER_VIEWPORT = True
 
-# Identifiant pour retrouver les objets masqués par ce script.
-# (Même valeur dans les deux scripts.)
-MARQUEUR = 1065999
+# True : désactive aussi les générateurs hors champ (gain de mémoire).
+DESACTIVER = True
+
+# Identifiants pour retrouver les objets modifiés par ce script.
+# (Mêmes valeurs dans les deux scripts.)
+MARQUEUR = 1065999            # objet masqué par le script
+MARQUEUR_DESACTIVE = 1066000  # générateur désactivé par le script
 
 # Objets qu'on ne touche jamais.
 IGNORES = (c4d.Ocamera, c4d.Olight, c4d.Osky, c4d.Ofloor,
            c4d.Oenvironment, c4d.Obackground, c4d.Oforeground)
 # ---------------------------------------------------------------------------
+
+
+def est_generateur(obj):
+    """True si l'objet a une case Activer (croix verte / rouge)."""
+    return bool(obj.GetInfo() & c4d.OBJECT_GENERATOR)
 
 
 def coins_boite(obj):
@@ -53,7 +64,7 @@ def est_dans_le_champ(obj, cam_inv, tx, ty):
     """
     r = obj.GetRad()
     if r.x == 0 and r.y == 0 and r.z == 0:
-        return True  # taille inconnue : par prudence on ne masque pas
+        return True  # taille inconnue : par prudence on ne touche pas
 
     pts = [cam_inv * p for p in coins_boite(obj)]
 
@@ -70,17 +81,40 @@ def est_dans_le_champ(obj, cam_inv, tx, ty):
     return True
 
 
-def reafficher(obj, doc):
-    """Réaffiche tous les objets masqués par ce script."""
+def retablir(obj, doc):
+    """Réaffiche et réactive tout ce que ce script avait modifié."""
     while obj:
         bc = obj.GetDataInstance()
-        if bc.GetBool(MARQUEUR):
+        if bc.GetBool(MARQUEUR) or bc.GetBool(MARQUEUR_DESACTIVE):
             doc.AddUndo(c4d.UNDOTYPE_CHANGE_SMALL, obj)
-            obj[c4d.ID_BASEOBJECT_VISIBILITY_EDITOR] = c4d.OBJECT_UNDEF
-            obj[c4d.ID_BASEOBJECT_VISIBILITY_RENDER] = c4d.OBJECT_UNDEF
-            bc.RemoveData(MARQUEUR)
-        reafficher(obj.GetDown(), doc)
+            if bc.GetBool(MARQUEUR):
+                obj[c4d.ID_BASEOBJECT_VISIBILITY_EDITOR] = c4d.OBJECT_UNDEF
+                obj[c4d.ID_BASEOBJECT_VISIBILITY_RENDER] = c4d.OBJECT_UNDEF
+                bc.RemoveData(MARQUEUR)
+            if bc.GetBool(MARQUEUR_DESACTIVE):
+                obj[c4d.ID_BASEOBJECT_GENERATOR_FLAG] = True
+                bc.RemoveData(MARQUEUR_DESACTIVE)
+        retablir(obj.GetDown(), doc)
         obj = obj.GetNext()
+
+
+def traiter(obj, doc, compteur):
+    """Masque un objet hors champ, et le désactive si c'est un générateur."""
+    doc.AddUndo(c4d.UNDOTYPE_CHANGE_SMALL, obj)
+    bc = obj.GetDataInstance()
+
+    if MASQUER_VIEWPORT:
+        obj[c4d.ID_BASEOBJECT_VISIBILITY_EDITOR] = c4d.OBJECT_OFF
+    obj[c4d.ID_BASEOBJECT_VISIBILITY_RENDER] = c4d.OBJECT_OFF
+    bc.SetBool(MARQUEUR, True)
+    compteur["masques"] += 1
+
+    # On ne désactive que les générateurs encore actifs
+    # (ceux que tu as désactivés toi-même ne sont pas touchés).
+    if DESACTIVER and est_generateur(obj) and obj[c4d.ID_BASEOBJECT_GENERATOR_FLAG]:
+        obj[c4d.ID_BASEOBJECT_GENERATOR_FLAG] = False
+        bc.SetBool(MARQUEUR_DESACTIVE, True)
+        compteur["desactives"] += 1
 
 
 def parcourir(obj, cam_inv, tx, ty, doc, compteur):
@@ -93,12 +127,7 @@ def parcourir(obj, cam_inv, tx, ty, doc, compteur):
         elif t not in IGNORES:
             deja_masque = obj[c4d.ID_BASEOBJECT_VISIBILITY_RENDER] == c4d.OBJECT_OFF
             if not deja_masque and not est_dans_le_champ(obj, cam_inv, tx, ty):
-                doc.AddUndo(c4d.UNDOTYPE_CHANGE_SMALL, obj)
-                if MASQUER_VIEWPORT:
-                    obj[c4d.ID_BASEOBJECT_VISIBILITY_EDITOR] = c4d.OBJECT_OFF
-                obj[c4d.ID_BASEOBJECT_VISIBILITY_RENDER] = c4d.OBJECT_OFF
-                obj.GetDataInstance().SetBool(MARQUEUR, True)
-                compteur[0] += 1
+                traiter(obj, doc, compteur)
         obj = obj.GetNext()
 
 
@@ -123,15 +152,18 @@ def main():
     cam_inv = ~cam.GetMg()  # passe du repère monde au repère caméra
 
     doc.StartUndo()
-    reafficher(doc.GetFirstObject(), doc)
-    doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)  # remet la scène à jour
+    retablir(doc.GetFirstObject(), doc)
+    # Recalcule la scène : les générateurs réactivés retrouvent leur taille
+    doc.ExecutePasses(None, True, True, True, c4d.BUILDFLAGS_NONE)
 
-    compteur = [0]
+    compteur = {"masques": 0, "desactives": 0}
     parcourir(doc.GetFirstObject(), cam_inv, tx, ty, doc, compteur)
     doc.EndUndo()
     c4d.EventAdd()
 
-    c4d.gui.MessageDialog("{} objet(s) hors champ masqué(s).".format(compteur[0]))
+    c4d.gui.MessageDialog(
+        "{} objet(s) hors champ masqué(s), dont {} générateur(s) désactivé(s)."
+        .format(compteur["masques"], compteur["desactives"]))
 
 
 if __name__ == "__main__":
